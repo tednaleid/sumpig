@@ -83,6 +83,13 @@ pub fn exclude_paths(
     Ok(excluded)
 }
 
+/// The directories above a path, outermost first: `./a/b/` yields `./` and `./a/`.
+fn ancestors(path: &str) -> impl Iterator<Item = &str> {
+    path.trim_end_matches('/')
+        .match_indices('/')
+        .map(|(i, _)| &path[..=i])
+}
+
 /// Returns true if `entry_path` is `path` itself or lies beneath it.
 fn is_at_or_under(entry_path: &str, path: &str) -> bool {
     entry_path
@@ -105,22 +112,18 @@ pub fn compare_manifests(
         entries2.iter().map(|e| (e.path.as_str(), e)).collect();
 
     // Collect directories with matching hashes (Merkle skip set).
-    let mut skipped_prefixes: HashSet<&str> = HashSet::new();
+    let mut matching_dirs: HashSet<&str> = HashSet::new();
     for e1 in entries1 {
         if e1.entry_type == EntryType::Dir
             && let Some(e2) = map2.get(e1.path.as_str())
             && e2.entry_type == EntryType::Dir
             && e1.value == e2.value
         {
-            skipped_prefixes.insert(&e1.path);
+            matching_dirs.insert(&e1.path);
         }
     }
 
-    let is_skipped = |path: &str| -> bool {
-        skipped_prefixes
-            .iter()
-            .any(|prefix| path != *prefix && path.starts_with(*prefix))
-    };
+    let is_skipped = |path: &str| ancestors(path).any(|dir| matching_dirs.contains(dir));
 
     let mut changed_dirs = Vec::new();
     let mut changed_files = Vec::new();
@@ -772,5 +775,39 @@ mod tests {
             assert!(result.is_err(), "{path:?}");
         }
         assert!(exclude_paths(&mut Vec::new(), &mut Vec::new(), &["a/b".into()], 2).is_ok());
+    }
+
+    #[test]
+    fn ancestors_exclude_the_path_itself() {
+        let of = |path| ancestors(path).collect::<Vec<_>>();
+        assert_eq!(of("./a/b/"), ["./", "./a/"]);
+        assert_eq!(of("./a/b.txt"), ["./", "./a/"]);
+        assert!(of("./").is_empty());
+    }
+
+    #[test]
+    fn matching_dir_skips_only_entries_beneath_it() {
+        // Values under ./a/ differ so that a comparison there would be reported.
+        let first = [
+            dir("r1", "./"),
+            dir("same", "./a/"),
+            file("x1", "./a/deep/f.txt"),
+            file("y1", "./ab.txt"),
+        ];
+        let second = [
+            dir("r2", "./"),
+            dir("same", "./a/"),
+            file("x2", "./a/deep/f.txt"),
+            file("y2", "./ab.txt"),
+        ];
+
+        let result = compare_manifests(&first, &second, "h1", "h2", 10);
+
+        let changed: Vec<&str> = result
+            .changed_files
+            .iter()
+            .map(|c| c.path.as_str())
+            .collect();
+        assert_eq!(changed, ["./ab.txt"]);
     }
 }
