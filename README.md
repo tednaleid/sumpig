@@ -161,6 +161,18 @@ stderr, so `sumpig compare a.txt b.txt | cut -f2` gives you just the paths, and
 Uses the Merkle tree property to skip matching subtrees, so comparison is fast
 even for large trees.
 
+To leave out directories that one machine intentionally does not have, such as folders
+turned off in Dropbox's Selective Sync, use `--exclude` with a path relative to the
+fingerprinted directory. Repeat it for more paths:
+
+```
+sumpig compare --exclude archives/photos --exclude archives/old ~/Dropbox
+```
+
+Exit code 0 then means everything outside the excluded paths matches. The summary on stderr
+lists each excluded path and how many entries it hid on each side. An excluded path can be a
+file or a directory, but not one deeper than the manifests' `--depth`.
+
 Exit codes: 0 = identical, 1 = differences found, 2 = usage error.
 
 ## How it works

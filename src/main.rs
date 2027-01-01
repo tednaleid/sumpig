@@ -66,6 +66,7 @@ enum Commands {
 EXAMPLES:
   sumpig compare machine-a.txt machine-b.txt
   sumpig compare ~/Documents   (auto-discovers 2 files in .sumpig-fingerprints/)
+  sumpig compare --exclude archives/photos ~/Dropbox   (repeat --exclude for more paths)
 
 Output (stdout, tab-separated):
   !\t./path/to/changed-file.txt
@@ -86,6 +87,11 @@ Exit codes: 0 = identical, 1 = differences found, 2 = error")]
         /// Fingerprint file(s) or directory containing .sumpig-fingerprints/
         #[arg(num_args = 1..=2)]
         paths: Vec<PathBuf>,
+
+        /// Leave out a path and everything under it, relative to the fingerprinted directory
+        /// (repeatable)
+        #[arg(long, value_name = "PATH")]
+        exclude: Vec<String>,
     },
 }
 
@@ -121,7 +127,7 @@ fn main() {
                 std::process::exit(1);
             }
         }
-        Commands::Compare { paths } => {
+        Commands::Compare { paths, exclude } => {
             let (file1, file2) = match resolve_compare_paths(&paths) {
                 Ok(pair) => pair,
                 Err(e) => {
@@ -129,7 +135,7 @@ fn main() {
                     std::process::exit(2);
                 }
             };
-            match run_compare(&file1, &file2) {
+            match run_compare(&file1, &file2, &exclude) {
                 Ok(identical) => {
                     if !identical {
                         std::process::exit(1);
@@ -189,13 +195,14 @@ fn resolve_compare_paths(
 fn run_compare(
     file1: &std::path::Path,
     file2: &std::path::Path,
+    exclude: &[String],
 ) -> Result<bool, Box<dyn std::error::Error>> {
     let reader1 = std::io::BufReader::new(fs::File::open(file1)?);
     let reader2 = std::io::BufReader::new(fs::File::open(file2)?);
 
-    let (header1, entries1) = sumpig::manifest::parse_manifest(reader1)
+    let (header1, mut entries1) = sumpig::manifest::parse_manifest(reader1)
         .map_err(|e| format!("{}: {e}", file1.display()))?;
-    let (header2, entries2) = sumpig::manifest::parse_manifest(reader2)
+    let (header2, mut entries2) = sumpig::manifest::parse_manifest(reader2)
         .map_err(|e| format!("{}: {e}", file2.display()))?;
 
     // Warn about mismatches that might confuse the user.
@@ -238,7 +245,15 @@ fn run_compare(
     let label2 = format!("{} ({})", header2.host, header2.date);
 
     let depth = header1.depth.min(header2.depth);
-    let result = sumpig::compare::compare_manifests(&entries1, &entries2, &label1, &label2, depth);
+    let excluded = sumpig::compare::exclude_paths(&mut entries1, &mut entries2, exclude, depth)?;
+    for x in &excluded {
+        if x.entries1 == 0 && x.entries2 == 0 {
+            eprintln!("warning: --exclude {} matched nothing", x.path);
+        }
+    }
+    let mut result =
+        sumpig::compare::compare_manifests(&entries1, &entries2, &label1, &label2, depth);
+    result.excluded = excluded;
 
     let report = sumpig::compare::format_report(&result);
     print!("{}", report.stdout);

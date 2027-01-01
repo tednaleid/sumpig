@@ -15,12 +15,79 @@ pub struct CompareResult {
     pub only_in_second: Vec<String>,
     pub dataless_warnings: HashSet<String>,
     pub error_warnings: HashSet<String>,
+    /// Paths removed from both manifests before comparing.
+    pub excluded: Vec<ExcludedPath>,
 }
 
 pub struct ChangedEntry {
     pub path: String,
     pub value1: String,
     pub value2: String,
+}
+
+/// A path left out of a comparison, with the number of entries it hid on each side.
+#[derive(Debug, PartialEq)]
+pub struct ExcludedPath {
+    pub path: String,
+    pub entries1: usize,
+    pub entries2: usize,
+}
+
+/// Remove excluded paths, and everything beneath them, from both sets of entries.
+///
+/// Directories above an excluded path are removed too: their hashes cover the excluded
+/// content, and everything else beneath them is listed and compared on its own. That only
+/// holds down to the manifest depth, so a deeper path is an error.
+pub fn exclude_paths(
+    entries1: &mut Vec<ManifestEntry>,
+    entries2: &mut Vec<ManifestEntry>,
+    excludes: &[String],
+    depth: usize,
+) -> Result<Vec<ExcludedPath>, String> {
+    let mut excluded = Vec::new();
+    for given in excludes {
+        let relative = given
+            .strip_prefix("./")
+            .unwrap_or(given)
+            .trim_end_matches('/');
+        if relative.is_empty() || relative == "." {
+            return Err(format!("--exclude '{given}' would exclude the whole tree"));
+        }
+        let path = format!("./{relative}");
+        if path_depth(&path) > depth {
+            return Err(format!(
+                "--exclude {path} is deeper than the manifest depth ({depth})"
+            ));
+        }
+        let count = |entries: &[ManifestEntry]| {
+            entries
+                .iter()
+                .filter(|e| is_at_or_under(&e.path, &path))
+                .count()
+        };
+        excluded.push(ExcludedPath {
+            entries1: count(entries1),
+            entries2: count(entries2),
+            path,
+        });
+    }
+
+    for entries in [entries1, entries2] {
+        entries.retain(|e| {
+            !excluded.iter().any(|x| {
+                let is_ancestor = e.path.ends_with('/') && x.path.starts_with(&e.path);
+                is_ancestor || is_at_or_under(&e.path, &x.path)
+            })
+        });
+    }
+    Ok(excluded)
+}
+
+/// Returns true if `entry_path` is `path` itself or lies beneath it.
+fn is_at_or_under(entry_path: &str, path: &str) -> bool {
+    entry_path
+        .strip_prefix(path)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 /// Compare two sets of manifest entries using the Merkle tree property.
@@ -139,6 +206,7 @@ pub fn compare_manifests(
         only_in_second,
         dataless_warnings,
         error_warnings,
+        excluded: Vec::new(),
     }
 }
 
@@ -172,8 +240,22 @@ pub fn format_report(result: &CompareResult) -> CompareReport {
     let mut stdout = String::new();
     let mut stderr = String::new();
 
+    if !result.excluded.is_empty() {
+        stderr.push_str("Excluded (not compared):\n");
+        for x in &result.excluded {
+            stderr.push_str(&format!(
+                "  {} ({} entries in first, {} in second)\n",
+                x.path, x.entries1, x.entries2
+            ));
+        }
+    }
+
     if result.identical {
-        stderr.push_str("Trees are identical.\n");
+        stderr.push_str(if result.excluded.is_empty() {
+            "Trees are identical.\n"
+        } else {
+            "Trees are identical outside the excluded paths.\n"
+        });
         return CompareReport { stdout, stderr };
     }
 
@@ -424,6 +506,7 @@ mod tests {
             only_in_second: vec![],
             dataless_warnings: HashSet::new(),
             error_warnings: HashSet::new(),
+            excluded: vec![],
         }
     }
 
@@ -605,5 +688,89 @@ mod tests {
         assert!(report.stderr.contains("locked.db"));
         assert!(!report.stdout.contains("cloud.txt"));
         assert!(!report.stdout.contains("locked.db"));
+    }
+
+    fn paths(entries: &[ManifestEntry]) -> Vec<&str> {
+        entries.iter().map(|e| e.path.as_str()).collect()
+    }
+
+    /// A tree where `photos` is one of two directories under `archives`.
+    fn archive_entries(root_hash: &str) -> Vec<ManifestEntry> {
+        vec![
+            entry(EntryType::Dir, root_hash, "./"),
+            entry(EntryType::Dir, root_hash, "./archives/"),
+            entry(EntryType::Dir, "b0", "./archives/books/"),
+            entry(EntryType::Blake3, "b1", "./archives/books/b.txt"),
+            entry(EntryType::Dir, "p0", "./archives/photos/"),
+            entry(EntryType::Blake3, "p1", "./archives/photos/p.jpg"),
+            entry(EntryType::Blake3, "p2", "./archives/photos-old.txt"),
+        ]
+    }
+
+    #[test]
+    fn exclude_removes_path_and_its_ancestors_only() {
+        let mut first = archive_entries("r1");
+        let mut second = archive_entries("r2");
+
+        let excluded =
+            exclude_paths(&mut first, &mut second, &["archives/photos".into()], 10).unwrap();
+
+        let kept = [
+            "./archives/books/",
+            "./archives/books/b.txt",
+            "./archives/photos-old.txt",
+        ];
+        assert_eq!(paths(&first), kept);
+        assert_eq!(paths(&second), kept);
+        assert_eq!(
+            excluded,
+            [ExcludedPath {
+                path: "./archives/photos".to_string(),
+                entries1: 2,
+                entries2: 2,
+            }]
+        );
+    }
+
+    #[test]
+    fn exclude_accepts_dot_slash_trailing_slash_and_files() {
+        for spelling in ["./archives/photos/", "archives/photos", "archives/photos/"] {
+            let mut first = archive_entries("r1");
+            exclude_paths(&mut first, &mut Vec::new(), &[spelling.into()], 10).unwrap();
+            assert!(!paths(&first).contains(&"./archives/photos/p.jpg"));
+        }
+
+        let mut first = archive_entries("r1");
+        let file = ["archives/books/b.txt".to_string()];
+        exclude_paths(&mut first, &mut Vec::new(), &file, 10).unwrap();
+        assert!(!paths(&first).contains(&"./archives/books/b.txt"));
+        assert!(paths(&first).contains(&"./archives/photos/p.jpg"));
+    }
+
+    #[test]
+    fn exclude_counts_overlapping_paths_separately() {
+        let mut first = archive_entries("r1");
+        let excludes = ["archives".to_string(), "archives/photos".to_string()];
+
+        let excluded = exclude_paths(&mut first, &mut Vec::new(), &excludes, 10).unwrap();
+
+        assert_eq!(excluded[0].entries1, 6);
+        assert_eq!(excluded[1].entries1, 2);
+    }
+
+    #[test]
+    fn exclude_without_paths_keeps_everything() {
+        let mut first = archive_entries("r1");
+        exclude_paths(&mut first, &mut Vec::new(), &[], 10).unwrap();
+        assert_eq!(first, archive_entries("r1"));
+    }
+
+    #[test]
+    fn exclude_rejects_root_and_paths_below_manifest_depth() {
+        for (path, depth) in [(".", 10), ("./", 10), ("", 10), ("a/b/c", 2)] {
+            let result = exclude_paths(&mut Vec::new(), &mut Vec::new(), &[path.into()], depth);
+            assert!(result.is_err(), "{path:?}");
+        }
+        assert!(exclude_paths(&mut Vec::new(), &mut Vec::new(), &["a/b".into()], 2).is_ok());
     }
 }

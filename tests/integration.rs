@@ -1636,3 +1636,107 @@ fn compare_unrecorded_ignore_settings_warns() {
         .success()
         .stderr(predicate::str::contains("b.txt: ignore settings unknown"));
 }
+
+// --- Compare --exclude integration tests ---
+
+/// Fingerprint two copies of the test tree, where only the second has an archives/photos
+/// directory and both have archives/books. Returns the two manifest paths.
+fn manifests_with_missing_photos(
+    dir: &TempDir,
+    depth: &str,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    let tree = create_test_tree(dir);
+    fs::create_dir_all(tree.join("archives/books")).unwrap();
+    fs::write(tree.join("archives/books/b.txt"), "book").unwrap();
+    let first = dir.path().join("first.txt");
+    let second = dir.path().join("second.txt");
+    fingerprint_with(&tree, &first, &["--depth", depth]);
+    fs::create_dir_all(tree.join("archives/photos")).unwrap();
+    fs::write(tree.join("archives/photos/p.jpg"), "photo").unwrap();
+    fingerprint_with(&tree, &second, &["--depth", depth]);
+    (first, second)
+}
+
+#[test]
+fn compare_exclude_makes_remaining_trees_identical() {
+    let dir = TempDir::new().unwrap();
+    let (first, second) = manifests_with_missing_photos(&dir, "10");
+
+    sumpig()
+        .arg("compare")
+        .args([&first, &second])
+        .assert()
+        .code(1);
+    sumpig()
+        .args(["compare", "--exclude", "archives/photos"])
+        .args([&first, &second])
+        .assert()
+        .success()
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains(
+            "./archives/photos (0 entries in first, 2 in second)",
+        ))
+        .stderr(predicate::str::contains(
+            "Trees are identical outside the excluded paths.",
+        ));
+}
+
+#[test]
+fn compare_exclude_still_reports_other_differences() {
+    let dir = TempDir::new().unwrap();
+    let (first, second) = manifests_with_missing_photos(&dir, "10");
+    let changed = fs::read_to_string(&second).unwrap();
+    let line = changed
+        .lines()
+        .find(|l| l.ends_with("books/b.txt"))
+        .unwrap();
+    let altered = format!("blake3:{}\t./archives/books/b.txt", "0".repeat(32));
+    fs::write(
+        &second,
+        changed
+            .replace(line, &altered)
+            .lines()
+            .map(|l| match l.ends_with("\t./archives/books/") {
+                true => format!("dir:{}\t./archives/books/\n", "0".repeat(32)),
+                false => format!("{l}\n"),
+            })
+            .collect::<String>(),
+    )
+    .unwrap();
+
+    sumpig()
+        .args(["compare", "--exclude", "archives/photos"])
+        .args([&first, &second])
+        .assert()
+        .code(1)
+        .stdout("!\t./archives/books/b.txt\n")
+        .stderr(predicate::str::contains("Excluded"));
+}
+
+#[test]
+fn compare_exclude_warns_when_nothing_matches() {
+    let dir = TempDir::new().unwrap();
+    let (first, second) = manifests_with_missing_photos(&dir, "10");
+
+    sumpig()
+        .args(["compare", "--exclude", "archives/fotos"])
+        .args([&first, &second])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "--exclude ./archives/fotos matched nothing",
+        ));
+}
+
+#[test]
+fn compare_exclude_deeper_than_manifest_is_an_error() {
+    let dir = TempDir::new().unwrap();
+    let (first, second) = manifests_with_missing_photos(&dir, "1");
+
+    sumpig()
+        .args(["compare", "--exclude", "archives/photos"])
+        .args([&first, &second])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("deeper than the manifest depth"));
+}
