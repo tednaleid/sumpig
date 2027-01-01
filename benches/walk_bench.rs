@@ -3,7 +3,8 @@ use std::fs;
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use tempfile::TempDir;
 
-use sumpig::walk::{self, WalkOptions};
+use sumpig::sync::is_excluded_from_sync;
+use sumpig::walk::{self, IgnoreSettings, WalkOptions};
 
 fn create_synthetic_tree(num_dirs: usize, files_per_dir: usize) -> TempDir {
     let dir = TempDir::new().unwrap();
@@ -50,7 +51,8 @@ fn bench_walk(c: &mut Criterion) {
         let dir = create_synthetic_tree(*num_dirs, *files_per_dir);
         group.bench_with_input(BenchmarkId::new("parallel", name), &dir, |b, dir| {
             let options = WalkOptions {
-                use_default_ignores: true,
+                ignore: IgnoreSettings::DEFAULT,
+                is_excluded_from_sync,
                 num_threads: 0,
             };
             b.iter(|| walk::walk_directory(dir.path(), &options));
@@ -64,14 +66,16 @@ fn bench_walk_ignore_filtering(c: &mut Criterion) {
     let mut group = c.benchmark_group("walk_ignore");
     group.bench_function("with_ignore", |b| {
         let options = WalkOptions {
-            use_default_ignores: true,
+            ignore: IgnoreSettings::DEFAULT,
+            is_excluded_from_sync,
             num_threads: 0,
         };
         b.iter(|| walk::walk_directory(dir.path(), &options));
     });
-    group.bench_function("no_ignore", |b| {
+    group.bench_function("ignore_none", |b| {
         let options = WalkOptions {
-            use_default_ignores: false,
+            ignore: IgnoreSettings::NONE,
+            is_excluded_from_sync,
             num_threads: 0,
         };
         b.iter(|| walk::walk_directory(dir.path(), &options));

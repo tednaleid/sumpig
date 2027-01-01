@@ -254,14 +254,14 @@ fn default_output_goes_to_sync_fingerprints() {
 }
 
 #[test]
-fn no_ignore_includes_node_modules() {
+fn ignore_none_includes_node_modules() {
     let dir = TempDir::new().unwrap();
     let tree = create_test_tree(&dir);
     fs::create_dir(tree.join("node_modules")).unwrap();
     fs::write(tree.join("node_modules/pkg.json"), "{}").unwrap();
 
     let out_skip = dir.path().join("with_skip.txt");
-    let out_noskip = dir.path().join("no_ignore.txt");
+    let out_noskip = dir.path().join("ignore_none.txt");
 
     sumpig()
         .args([
@@ -278,7 +278,8 @@ fn no_ignore_includes_node_modules() {
             &tree.to_string_lossy(),
             "--output",
             &out_noskip.to_string_lossy(),
-            "--no-ignore",
+            "--ignore",
+            "none",
         ])
         .assert()
         .success();
@@ -356,10 +357,26 @@ fn nonexistent_path_exits_with_error() {
 }
 
 #[test]
-fn fingerprint_empty_directory() {
+fn fingerprint_empty_directory_fails_without_manifest() {
     let dir = TempDir::new().unwrap();
     let tree = dir.path().join("empty_tree");
     fs::create_dir(&tree).unwrap();
+
+    sumpig()
+        .args(["fingerprint", &tree.to_string_lossy()])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("nothing to hash"));
+
+    assert!(!tree.join(".sumpig-fingerprints").exists());
+}
+
+#[test]
+fn fingerprint_fails_when_everything_is_ignored() {
+    let dir = TempDir::new().unwrap();
+    let tree = dir.path().join("tree");
+    fs::create_dir_all(tree.join("node_modules")).unwrap();
+    fs::write(tree.join("node_modules/pkg.json"), "{}").unwrap();
     let output_file = dir.path().join("manifest.txt");
 
     sumpig()
@@ -370,11 +387,10 @@ fn fingerprint_empty_directory() {
             &output_file.to_string_lossy(),
         ])
         .assert()
-        .success();
+        .code(1)
+        .stderr(predicate::str::contains("nothing to hash"));
 
-    let manifest = fs::read_to_string(&output_file).unwrap();
-    assert!(manifest.contains("# total_files: 0\n"));
-    assert!(manifest.contains("\t./\n")); // Root entry should still exist.
+    assert!(!output_file.exists());
 }
 
 #[test]
@@ -1404,4 +1420,219 @@ fn hydrate_flag_accepted_and_produces_content_hashes() {
     // All files should be blake3 (no dataless entries in a temp dir).
     assert!(!contents.contains("dataless:"));
     assert!(contents.contains("blake3:"));
+}
+
+// --- Ignore settings integration tests ---
+
+/// Fingerprint with extra arguments and return the manifest text.
+fn fingerprint_with(tree: &std::path::Path, output: &std::path::Path, extra: &[&str]) -> String {
+    sumpig()
+        .arg("fingerprint")
+        .arg(tree)
+        .arg("--output")
+        .arg(output)
+        .arg("--quiet")
+        .args(extra)
+        .assert()
+        .success();
+    fs::read_to_string(output).unwrap()
+}
+
+/// Remove the "# ignore:" line, as in manifests that do not record ignore settings.
+fn remove_ignore_line(manifest: &std::path::Path) {
+    let text = fs::read_to_string(manifest).unwrap();
+    assert!(text.contains("# ignore: "));
+    let kept: String = text
+        .lines()
+        .filter(|l| !l.starts_with("# ignore: "))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    fs::write(manifest, kept).unwrap();
+}
+
+#[test]
+fn ignore_settings_recorded_in_header() {
+    let dir = TempDir::new().unwrap();
+    let tree = create_test_tree(&dir);
+    let out = dir.path().join("m.txt");
+
+    assert!(fingerprint_with(&tree, &out, &[]).contains("# ignore: default\n"));
+    assert!(fingerprint_with(&tree, &out, &["--ignore", "none"]).contains("# ignore: none\n"));
+}
+
+#[test]
+fn no_ignore_flag_is_removed() {
+    let dir = TempDir::new().unwrap();
+    let tree = create_test_tree(&dir);
+
+    sumpig()
+        .args(["fingerprint", &tree.to_string_lossy(), "--no-ignore"])
+        .assert()
+        .code(2);
+}
+
+#[test]
+fn ignore_rejects_none_with_other_values() {
+    let dir = TempDir::new().unwrap();
+    let tree = create_test_tree(&dir);
+
+    sumpig()
+        .args([
+            "fingerprint",
+            &tree.to_string_lossy(),
+            "--ignore",
+            "none,default",
+        ])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("cannot be combined"));
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn ignore_unsynced_replaces_default_list() {
+    let dir = TempDir::new().unwrap();
+    let tree = create_test_tree(&dir);
+    fs::create_dir(tree.join("node_modules")).unwrap();
+    fs::write(tree.join("node_modules/pkg.json"), "{}").unwrap();
+    fs::write(tree.join(".DS_Store"), "finder").unwrap();
+    let out = dir.path().join("m.txt");
+
+    let unsynced = fingerprint_with(&tree, &out, &["--ignore", "unsynced"]);
+    assert!(unsynced.contains("# ignore: unsynced\n"));
+    assert!(unsynced.contains("# sync_exclusions: 0\n"));
+    assert!(unsynced.contains("node_modules/pkg.json"));
+    assert!(!unsynced.contains(".DS_Store"));
+
+    let both = fingerprint_with(&tree, &out, &["--ignore", "unsynced,default"]);
+    assert!(both.contains("# ignore: default,unsynced\n"));
+    assert!(!both.contains("node_modules"));
+}
+
+#[test]
+#[cfg(not(target_os = "macos"))]
+fn ignore_unsynced_requires_macos() {
+    let dir = TempDir::new().unwrap();
+    let tree = create_test_tree(&dir);
+
+    sumpig()
+        .args([
+            "fingerprint",
+            &tree.to_string_lossy(),
+            "--ignore",
+            "unsynced",
+        ])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("only supported on macOS"));
+}
+
+#[test]
+fn match_settings_applies_ignore_settings() {
+    let dir = TempDir::new().unwrap();
+    let tree = create_test_tree(&dir);
+    fs::create_dir(tree.join("node_modules")).unwrap();
+    fs::write(tree.join("node_modules/pkg.json"), "{}").unwrap();
+    let reference = dir.path().join("reference.txt");
+    let matched = dir.path().join("matched.txt");
+
+    fingerprint_with(&tree, &reference, &["--ignore", "none"]);
+    let manifest = fingerprint_with(&tree, &matched, &["-m", &reference.to_string_lossy()]);
+
+    assert!(manifest.contains("# ignore: none\n"));
+    assert!(manifest.contains("node_modules/pkg.json"));
+}
+
+#[test]
+fn match_settings_rejects_ignore_when_recorded() {
+    let dir = TempDir::new().unwrap();
+    let tree = create_test_tree(&dir);
+    let reference = dir.path().join("reference.txt");
+    fingerprint_with(&tree, &reference, &[]);
+
+    sumpig()
+        .args([
+            "fingerprint",
+            &tree.to_string_lossy(),
+            "-m",
+            &reference.to_string_lossy(),
+            "--ignore",
+            "none",
+        ])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("cannot be used with"));
+}
+
+#[test]
+fn match_settings_uses_ignore_option_when_not_recorded() {
+    let dir = TempDir::new().unwrap();
+    let tree = create_test_tree(&dir);
+    let reference = dir.path().join("reference.txt");
+    let matched = dir.path().join("matched.txt");
+    fingerprint_with(&tree, &reference, &[]);
+    remove_ignore_line(&reference);
+
+    sumpig()
+        .args([
+            "fingerprint",
+            &tree.to_string_lossy(),
+            "--output",
+            &matched.to_string_lossy(),
+            "-m",
+            &reference.to_string_lossy(),
+            "--ignore",
+            "none",
+        ])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "does not record ignore settings, using none",
+        ));
+    let manifest = fs::read_to_string(&matched).unwrap();
+    assert!(manifest.contains("# ignore: none\n"));
+}
+
+#[test]
+fn compare_ignore_mismatch_warns() {
+    let dir = TempDir::new().unwrap();
+    let tree = create_test_tree(&dir);
+    let a = dir.path().join("a.txt");
+    let b = dir.path().join("b.txt");
+    fingerprint_with(&tree, &a, &[]);
+    fingerprint_with(&tree, &b, &["--ignore", "none"]);
+
+    sumpig()
+        .arg("compare")
+        .args([&a, &b])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "ignore settings mismatch (default vs none)",
+        ));
+}
+
+#[test]
+fn compare_unrecorded_ignore_settings_warns() {
+    let dir = TempDir::new().unwrap();
+    let tree = create_test_tree(&dir);
+    let a = dir.path().join("a.txt");
+    let b = dir.path().join("b.txt");
+    fingerprint_with(&tree, &a, &[]);
+    fingerprint_with(&tree, &b, &[]);
+
+    sumpig()
+        .arg("compare")
+        .args([&a, &b])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("ignore settings").not());
+
+    remove_ignore_line(&b);
+    sumpig()
+        .arg("compare")
+        .args([&a, &b])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("b.txt: ignore settings unknown"));
 }

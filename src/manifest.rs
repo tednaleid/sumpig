@@ -1,6 +1,7 @@
 use std::io;
 
 use crate::merkle::{EntryType, FlatEntry};
+use crate::walk::IgnoreSettings;
 
 pub struct ManifestHeader {
     pub host: String,
@@ -13,6 +14,10 @@ pub struct ManifestHeader {
     pub root_hash: String,
     /// Fingerprint mode: "content" (default) or "fast" (metadata-only).
     pub mode: String,
+    /// Which entries were left out. None if the manifest does not record it.
+    pub ignore: Option<IgnoreSettings>,
+    /// Number of sync exclusions left out. None unless sync exclusions were applied.
+    pub sync_exclusions: Option<usize>,
 }
 
 /// A parsed manifest entry (from a fingerprint file).
@@ -40,6 +45,12 @@ pub fn write_manifest<W: io::Write>(
     writeln!(writer, "# total_bytes: {}", header.total_bytes)?;
     writeln!(writer, "# root: {}", header.root_hash)?;
     writeln!(writer, "# mode: {}", header.mode)?;
+    if let Some(ignore) = header.ignore {
+        writeln!(writer, "# ignore: {ignore}")?;
+    }
+    if let Some(count) = header.sync_exclusions {
+        writeln!(writer, "# sync_exclusions: {count}")?;
+    }
     for entry in entries {
         let type_tag = match entry.entry_type {
             EntryType::Blake3 => "blake3",
@@ -53,10 +64,9 @@ pub fn write_manifest<W: io::Write>(
     Ok(())
 }
 
-/// Parse only the header from a manifest file, ignoring entries.
-/// Stops reading as soon as it encounters the first data line.
-pub fn parse_manifest_header<R: io::BufRead>(reader: R) -> Result<ManifestHeader, ParseError> {
-    let mut header = ManifestHeader {
+/// A header with no fields read yet. Manifests without a mode line are content manifests.
+fn blank_header() -> ManifestHeader {
+    ManifestHeader {
         host: String::new(),
         path: String::new(),
         depth: 0,
@@ -66,7 +76,50 @@ pub fn parse_manifest_header<R: io::BufRead>(reader: R) -> Result<ManifestHeader
         total_bytes: 0,
         root_hash: String::new(),
         mode: "content".to_string(),
-    };
+        ignore: None,
+        sync_exclusions: None,
+    }
+}
+
+fn parse_count<T: std::str::FromStr>(key: &str, value: &str) -> Result<T, ParseError> {
+    value
+        .parse()
+        .map_err(|_| ParseError::Format(format!("invalid {key}: {value}")))
+}
+
+/// Store one "# key: value" header line. Unknown keys are ignored.
+fn parse_header_field(
+    header: &mut ManifestHeader,
+    key: &str,
+    value: &str,
+) -> Result<(), ParseError> {
+    match key {
+        "host" => header.host = value.to_string(),
+        "path" => header.path = value.to_string(),
+        "depth" => header.depth = parse_count(key, value)?,
+        "date" => header.date = value.to_string(),
+        "total_files" => header.total_files = parse_count(key, value)?,
+        "total_dirs" => header.total_dirs = parse_count(key, value)?,
+        "total_bytes" => header.total_bytes = parse_count(key, value)?,
+        "root" => header.root_hash = value.to_string(),
+        "mode" => header.mode = value.to_string(),
+        "ignore" => {
+            header.ignore = Some(
+                value
+                    .parse()
+                    .map_err(|e| ParseError::Format(format!("invalid ignore: {e}")))?,
+            );
+        }
+        "sync_exclusions" => header.sync_exclusions = Some(parse_count(key, value)?),
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Parse only the header from a manifest file, ignoring entries.
+/// Stops reading as soon as it encounters the first data line.
+pub fn parse_manifest_header<R: io::BufRead>(reader: R) -> Result<ManifestHeader, ParseError> {
+    let mut header = blank_header();
 
     for line in reader.lines() {
         let line = line?;
@@ -81,34 +134,7 @@ pub fn parse_manifest_header<R: io::BufRead>(reader: R) -> Result<ManifestHeader
         };
 
         if let Some((key, value)) = rest.split_once(": ") {
-            match key {
-                "host" => header.host = value.to_string(),
-                "path" => header.path = value.to_string(),
-                "depth" => {
-                    header.depth = value
-                        .parse()
-                        .map_err(|_| ParseError::Format(format!("invalid depth: {value}")))?;
-                }
-                "date" => header.date = value.to_string(),
-                "total_files" => {
-                    header.total_files = value
-                        .parse()
-                        .map_err(|_| ParseError::Format(format!("invalid total_files: {value}")))?;
-                }
-                "total_dirs" => {
-                    header.total_dirs = value
-                        .parse()
-                        .map_err(|_| ParseError::Format(format!("invalid total_dirs: {value}")))?;
-                }
-                "total_bytes" => {
-                    header.total_bytes = value
-                        .parse()
-                        .map_err(|_| ParseError::Format(format!("invalid total_bytes: {value}")))?;
-                }
-                "root" => header.root_hash = value.to_string(),
-                "mode" => header.mode = value.to_string(),
-                _ => {}
-            }
+            parse_header_field(&mut header, key, value)?;
         }
     }
 
@@ -119,17 +145,7 @@ pub fn parse_manifest_header<R: io::BufRead>(reader: R) -> Result<ManifestHeader
 pub fn parse_manifest<R: io::BufRead>(
     reader: R,
 ) -> Result<(ManifestHeader, Vec<ManifestEntry>), ParseError> {
-    let mut header = ManifestHeader {
-        host: String::new(),
-        path: String::new(),
-        depth: 0,
-        date: String::new(),
-        total_files: 0,
-        total_dirs: 0,
-        total_bytes: 0,
-        root_hash: String::new(),
-        mode: "content".to_string(),
-    };
+    let mut header = blank_header();
     let mut entries = Vec::new();
 
     for line in reader.lines() {
@@ -143,34 +159,7 @@ pub fn parse_manifest<R: io::BufRead>(
         if let Some(rest) = line.strip_prefix("# ") {
             // Header comment line.
             if let Some((key, value)) = rest.split_once(": ") {
-                match key {
-                    "host" => header.host = value.to_string(),
-                    "path" => header.path = value.to_string(),
-                    "depth" => {
-                        header.depth = value
-                            .parse()
-                            .map_err(|_| ParseError::Format(format!("invalid depth: {value}")))?;
-                    }
-                    "date" => header.date = value.to_string(),
-                    "total_files" => {
-                        header.total_files = value.parse().map_err(|_| {
-                            ParseError::Format(format!("invalid total_files: {value}"))
-                        })?;
-                    }
-                    "total_dirs" => {
-                        header.total_dirs = value.parse().map_err(|_| {
-                            ParseError::Format(format!("invalid total_dirs: {value}"))
-                        })?;
-                    }
-                    "total_bytes" => {
-                        header.total_bytes = value.parse().map_err(|_| {
-                            ParseError::Format(format!("invalid total_bytes: {value}"))
-                        })?;
-                    }
-                    "root" => header.root_hash = value.to_string(),
-                    "mode" => header.mode = value.to_string(),
-                    _ => {} // Unknown header fields are ignored.
-                }
+                parse_header_field(&mut header, key, value)?;
             }
             // Lines like "# sumpig fingerprint" (no ": ") are silently skipped.
             continue;
@@ -300,6 +289,11 @@ mod tests {
             total_bytes: 1024,
             root_hash: "a1b2c3d4e5f67890a1b2c3d4e5f67890".to_string(),
             mode: "content".to_string(),
+            ignore: Some(IgnoreSettings {
+                default_list: true,
+                unsynced: true,
+            }),
+            sync_exclusions: Some(7),
         }
     }
 
@@ -476,5 +470,31 @@ mod tests {
         assert_eq!(&date[13..14], ":");
         assert_eq!(&date[16..17], ":");
         assert!(date.ends_with('Z'), "ISO date should end with Z: {date}");
+    }
+
+    #[test]
+    fn ignore_settings_survive_round_trip() {
+        let mut buf = Vec::new();
+        write_manifest(&mut buf, &sample_header(), &sample_entries()).unwrap();
+
+        for parsed in [
+            parse_manifest_header(buf.as_slice()).unwrap(),
+            parse_manifest(buf.as_slice()).unwrap().0,
+        ] {
+            assert_eq!(parsed.ignore, sample_header().ignore);
+            assert_eq!(parsed.sync_exclusions, Some(7));
+        }
+    }
+
+    #[test]
+    fn missing_ignore_line_parses_as_unrecorded() {
+        let header = parse_manifest_header("# host: h\n".as_bytes()).unwrap();
+        assert_eq!(header.ignore, None);
+        assert_eq!(header.sync_exclusions, None);
+    }
+
+    #[test]
+    fn invalid_ignore_line_is_an_error() {
+        assert!(parse_manifest_header("# ignore: bogus\n".as_bytes()).is_err());
     }
 }

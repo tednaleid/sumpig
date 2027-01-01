@@ -31,7 +31,8 @@ The cost of undetected sync failures is high: working on corrupted repos, losing
 - [ ] Unreadable files (permission denied, I/O error) recorded as `error:<reason>` entries
 - [ ] Compare flags dataless and error entries as warnings
 - [ ] `--depth N` controls output granularity without affecting hash correctness (same root hash at any depth)
-- [ ] `--no-ignore` overrides the default ignore list for full verification
+- [ ] `--ignore none` overrides the default ignore list for full verification
+- [ ] `--ignore unsynced` leaves out exactly what the sync provider excludes from sync
 - [ ] Default output writes to `<path>/.sumpig-fingerprints/<hostname>.txt`
 - [ ] All unit tests pass and run in under 5 seconds total
 - [ ] All integration tests pass and run in under 10 seconds total
@@ -45,7 +46,7 @@ The cost of undetected sync failures is high: working on corrupted repos, losing
 - `fingerprint` subcommand: parallel directory walk, BLAKE3 hashing, Merkle tree construction, manifest output
 - `compare` subcommand: two-manifest comparison with Merkle skip, structured diff report
 - Configurable output depth (`--depth N`)
-- Configurable ignore list (`--no-ignore` to disable defaults)
+- Configurable ignore settings (`--ignore default`, `unsynced`, `default,unsynced`, or `none`)
 - Configurable output path (`--output FILE`)
 - Configurable parallelism (`--jobs N`)
 - Dataless file detection (macOS SF_DATALESS)
@@ -63,7 +64,7 @@ The cost of undetected sync failures is high: working on corrupted repos, losing
 - Network transfer of fingerprint files -- iCloud syncs the `.sumpig-fingerprints/` directory naturally
 - GUI or TUI -- this is a CLI tool
 - Cross-platform support beyond macOS -- primary use case is Mac-to-Mac; Linux/Windows can be added later if needed
-- Custom ignore list configuration (beyond --no-ignore) -- the defaults cover the common cases; full customization adds complexity for little value in v1
+- Custom ignore patterns (beyond the `--ignore` settings) -- the defaults cover the common cases; full customization adds complexity for little value in v1
 
 ### Future Considerations
 

@@ -59,9 +59,38 @@ Options:
 - `--depth N` -- control output granularity (default: 10). Does not affect hashing depth.
 - `--output FILE` -- write manifest to a specific path instead of the default.
 - `--jobs N` -- number of worker threads (default: all cores).
-- `--no-ignore` -- disable the default ignore list (node_modules, target, .venv, etc.).
+- `--ignore WHAT` -- what to leave out: `default`, `unsynced`, `default,unsynced`, or `none`. See [Choosing what to ignore](#choosing-what-to-ignore).
+- `--match-settings FILE`, `-m` -- reuse the depth, mode, and ignore settings recorded in an existing manifest.
 - `--quiet` -- suppress progress bars and summary output.
 - `--tag [NAME]` -- tag the output file with a name, or a timestamp if no name is given.
+
+If there is nothing to hash, `fingerprint` exits 1 and writes no manifest.
+
+### Choosing what to ignore
+
+| Option | Leaves out |
+|---|---|
+| `--ignore default` (or no option) | the default ignore list: regenerable or machine-specific names such as `node_modules`, `target`, `.venv`, `.DS_Store` |
+| `--ignore unsynced` | only what Dropbox or iCloud does not sync |
+| `--ignore default,unsynced` | both |
+| `--ignore none` | nothing |
+
+To check that Dropbox synced everything it should have, run this on each machine, on the
+Dropbox root or any directory inside it:
+
+```
+sumpig fingerprint --ignore unsynced ~/Library/CloudStorage/Dropbox
+```
+
+`unsynced` is macOS-only. It uses the sync status macOS reports for each entry instead of
+interpreting `rules.dropboxignore`, so a file that matches a rule but was synced before the
+rule existed is still hashed. It also leaves out `.DS_Store` and `.sumpig-fingerprints`.
+Looking up the status takes under a millisecond per entry, which adds minutes on trees with
+hundreds of thousands of entries. Outside a synced folder nothing is unsynced, so everything
+else is hashed.
+
+Manifests record these settings (`# ignore: default`), and `compare` warns when they differ
+or are missing.
 
 ### Tracking changes over time
 

@@ -19,6 +19,7 @@ Single crate with library + binary targets. Modules:
 
 - `hash.rs` -- BLAKE3 file hashing, metadata hashing (--metadata / -M), dataless detection (skipped with --hydrate to force download), error recording
 - `walk.rs` -- parallel directory walking with configurable skip list
+- `sync.rs` -- macOS lookup of whether the sync provider excludes an entry (`--ignore unsynced`)
 - `merkle.rs` -- streaming Merkle tree computation (no in-memory tree)
 - `manifest.rs` -- manifest file writing and parsing
 - `compare.rs` -- two-manifest comparison with Merkle skip optimization (Phase 2)

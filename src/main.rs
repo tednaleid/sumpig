@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
 use indicatif::{ProgressBar, ProgressStyle};
+use sumpig::walk::IgnoreSettings;
 
 #[derive(Parser)]
 #[command(
@@ -35,9 +36,10 @@ enum Commands {
         #[arg(short, long)]
         jobs: Option<usize>,
 
-        /// Disable default ignore list (hash everything)
-        #[arg(long)]
-        no_ignore: bool,
+        /// What to leave out: "default" (built-in list), "unsynced" (entries excluded from
+        /// Dropbox/iCloud sync, macOS only), "default,unsynced", or "none" [default: default]
+        #[arg(long, value_name = "WHAT")]
+        ignore: Option<IgnoreSettings>,
 
         /// Suppress progress bars and summary output
         #[arg(short, long)]
@@ -51,7 +53,7 @@ enum Commands {
         #[arg(long, num_args = 0..=1, default_missing_value = "")]
         tag: Option<String>,
 
-        /// Use settings (depth, mode) from an existing manifest file
+        /// Use settings (depth, mode, ignore) from an existing manifest file
         #[arg(short = 'm', long, conflicts_with_all = ["depth", "metadata"])]
         match_settings: Option<PathBuf>,
 
@@ -96,7 +98,7 @@ fn main() {
             depth,
             output,
             jobs,
-            no_ignore,
+            ignore,
             quiet,
             metadata,
             tag,
@@ -108,7 +110,7 @@ fn main() {
                 depth,
                 output: output.as_deref(),
                 jobs,
-                no_ignore,
+                ignore,
                 quiet,
                 metadata,
                 tag: tag.as_deref(),
@@ -216,6 +218,22 @@ fn run_compare(
         );
     }
 
+    match (header1.ignore, header2.ignore) {
+        (Some(ignore1), Some(ignore2)) if ignore1 != ignore2 => {
+            eprintln!(
+                "warning: ignore settings mismatch ({ignore1} vs {ignore2}), \
+                 some differences may be entries only one side ignored",
+            );
+        }
+        _ => {
+            for (file, header) in [(file1, &header1), (file2, &header2)] {
+                if header.ignore.is_none() {
+                    eprintln!("warning: {}: ignore settings unknown", file.display());
+                }
+            }
+        }
+    }
+
     let label1 = format!("{} ({})", header1.host, header1.date);
     let label2 = format!("{} ({})", header2.host, header2.date);
 
@@ -234,7 +252,7 @@ struct FingerprintOptions<'a> {
     depth: Option<usize>,
     output: Option<&'a std::path::Path>,
     jobs: Option<usize>,
-    no_ignore: bool,
+    ignore: Option<IgnoreSettings>,
     quiet: bool,
     metadata: bool,
     tag: Option<&'a str>,
@@ -254,8 +272,8 @@ fn run_fingerprint(opts: &FingerprintOptions) -> Result<(), Box<dyn std::error::
         return Err(format!("{}: not a directory", opts.path.display()).into());
     }
 
-    // Resolve settings: --match-settings overrides depth and mode from a reference manifest.
-    let (depth, metadata) = if let Some(ref_path) = opts.match_settings {
+    // Resolve settings: --match-settings takes them from a reference manifest.
+    let (depth, metadata, ignore) = if let Some(ref_path) = opts.match_settings {
         let file = fs::File::open(ref_path)
             .map_err(|e| format!("--match-settings: {}: {e}", ref_path.display()))?;
         let reader = std::io::BufReader::new(file);
@@ -263,18 +281,46 @@ fn run_fingerprint(opts: &FingerprintOptions) -> Result<(), Box<dyn std::error::
             .map_err(|e| format!("--match-settings: {}: {e}", ref_path.display()))?;
 
         let use_metadata = header.mode == "fast";
+        let ignore = match (header.ignore, opts.ignore) {
+            (Some(_), Some(_)) => {
+                return Err(format!(
+                    "--ignore cannot be used with --match-settings: {} records its ignore settings",
+                    ref_path.display()
+                )
+                .into());
+            }
+            (Some(recorded), None) => recorded,
+            (None, given) => {
+                let ignore = given.unwrap_or(IgnoreSettings::DEFAULT);
+                if !opts.quiet {
+                    eprintln!(
+                        "  {} does not record ignore settings, using {ignore}",
+                        ref_path.display()
+                    );
+                }
+                ignore
+            }
+        };
         if !opts.quiet {
             eprintln!(
-                "  Using settings from {}: depth={}, mode={}",
+                "  Using settings from {}: depth={}, mode={}, ignore={ignore}",
                 ref_path.display(),
                 header.depth,
                 header.mode,
             );
         }
-        (header.depth, use_metadata)
+        (header.depth, use_metadata, ignore)
     } else {
-        (opts.depth.unwrap_or(10), opts.metadata)
+        (
+            opts.depth.unwrap_or(10),
+            opts.metadata,
+            opts.ignore.unwrap_or(IgnoreSettings::DEFAULT),
+        )
     };
+
+    if ignore.unsynced && !cfg!(target_os = "macos") {
+        return Err("ignoring unsynced entries is only supported on macOS".into());
+    }
 
     // Walk and hash files in parallel (pipelined).
     let pb: Option<ProgressBar> = if !opts.quiet {
@@ -287,7 +333,8 @@ fn run_fingerprint(opts: &FingerprintOptions) -> Result<(), Box<dyn std::error::
     };
 
     let walk_options = sumpig::walk::WalkOptions {
-        use_default_ignores: !opts.no_ignore,
+        ignore,
+        is_excluded_from_sync: sumpig::sync::is_excluded_from_sync,
         num_threads: opts.jobs.unwrap_or(0),
     };
     let pb_clone = pb.clone();
@@ -315,6 +362,14 @@ fn run_fingerprint(opts: &FingerprintOptions) -> Result<(), Box<dyn std::error::
     sorted_entries.extend(pipeline.errors);
     sorted_entries.sort_by(|a, b| a.0.cmp(&b.0));
 
+    if sorted_entries.is_empty() {
+        return Err(format!(
+            "{}: nothing to hash (ignore: {ignore})",
+            canonical.display()
+        )
+        .into());
+    }
+
     // Compute Merkle tree and produce flat entries.
     let (flat_entries, root_hash) = sumpig::merkle::compute_manifest(&sorted_entries, depth);
 
@@ -334,6 +389,8 @@ fn run_fingerprint(opts: &FingerprintOptions) -> Result<(), Box<dyn std::error::
         total_bytes,
         root_hash: sumpig::hash::hash_to_hex(&root_hash),
         mode: if metadata { "fast" } else { "content" }.to_string(),
+        ignore: Some(ignore),
+        sync_exclusions: ignore.unsynced.then_some(pipeline.sync_exclusions),
     };
 
     // Determine output path.
@@ -372,6 +429,12 @@ fn run_fingerprint(opts: &FingerprintOptions) -> Result<(), Box<dyn std::error::
             sumpig::hash::hash_to_hex(&root_hash),
             output_path.display(),
         );
+        match header.sync_exclusions {
+            Some(count) => {
+                eprintln!("  Ignored: {ignore} ({count} entries excluded from sync)")
+            }
+            None => eprintln!("  Ignored: {ignore}"),
+        }
         if let Some(ref_path) = opts.match_settings {
             eprintln!(
                 "  To compare: sumpig compare {} {}",

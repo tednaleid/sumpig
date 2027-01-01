@@ -1,10 +1,67 @@
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+/// Which entries a fingerprint leaves out. Both fields false means nothing is ignored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IgnoreSettings {
+    /// Apply the default ignore list.
+    pub default_list: bool,
+    /// Leave out entries the sync provider has excluded from sync.
+    pub unsynced: bool,
+}
+
+impl IgnoreSettings {
+    pub const DEFAULT: Self = Self {
+        default_list: true,
+        unsynced: false,
+    };
+    pub const NONE: Self = Self {
+        default_list: false,
+        unsynced: false,
+    };
+}
+
+impl FromStr for IgnoreSettings {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if s == "none" {
+            return Ok(Self::NONE);
+        }
+        let mut settings = Self::NONE;
+        for name in s.split(',') {
+            match name {
+                "default" => settings.default_list = true,
+                "unsynced" => settings.unsynced = true,
+                "none" => return Err("'none' cannot be combined with other values".to_string()),
+                _ => {
+                    return Err(format!(
+                        "unknown value '{name}' (expected default, unsynced, or none)"
+                    ));
+                }
+            }
+        }
+        Ok(settings)
+    }
+}
+
+impl std::fmt::Display for IgnoreSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match (self.default_list, self.unsynced) {
+            (true, true) => "default,unsynced",
+            (true, false) => "default",
+            (false, true) => "unsynced",
+            (false, false) => "none",
+        })
+    }
+}
+
 pub struct WalkOptions {
-    /// If true, apply the default ignore list. If false (--no-ignore), hash everything.
-    pub use_default_ignores: bool,
+    pub ignore: IgnoreSettings,
+    /// Reports whether the sync provider excludes an entry. Used when `ignore.unsynced` is set.
+    pub is_excluded_from_sync: fn(&Path) -> bool,
     /// Number of threads for parallel walking. 0 means use rayon default (num CPUs).
     pub num_threads: usize,
 }
@@ -29,6 +86,8 @@ pub struct WalkError {
 pub struct WalkResult {
     pub entries: Vec<WalkEntry>,
     pub errors: Vec<WalkError>,
+    /// Entries left out as sync exclusions. An excluded directory counts once.
+    pub sync_exclusions: usize,
 }
 
 /// Directories to ignore (not hashed, not listed).
@@ -112,6 +171,10 @@ pub const IGNORE_FILE_SUFFIXES: &[&str] = &["~"];
 pub const IGNORE_EXTENSIONS: &[&str] =
     &["nosync", "pyc", "pyo", "class", "swp", "bak", "safetensors"];
 
+/// Names left out with sync exclusions although the provider does not report them as excluded.
+/// Dropbox never uploads .DS_Store, and sumpig's own output differs on every machine.
+pub const UNSYNCED_NAMES: &[&str] = &[".DS_Store", ".sumpig-fingerprints"];
+
 /// Returns true if the entry should be excluded by default ignore rules.
 /// `name` is the file/directory basename, `is_dir` is whether it's a directory,
 /// and `parent_rel_path` is the relative path from root to the parent directory.
@@ -159,13 +222,17 @@ fn should_ignore(name: &str, is_dir: bool, parent_rel_path: &Path) -> bool {
     false
 }
 
-/// Walk a directory tree, returning sorted entries and any errors encountered.
-/// Applies default ignore list unless options.use_default_ignores is false.
-pub fn walk_directory(root: &Path, options: &WalkOptions) -> WalkResult {
-    let ignore = options.use_default_ignores;
+/// Build the parallel walker, dropping ignored entries before they are descended into.
+/// Listing errors are pushed to `errors`, and sync exclusions are counted in `sync_exclusions`.
+fn build_walker(
+    root: &Path,
+    options: &WalkOptions,
+    errors: Arc<Mutex<Vec<WalkError>>>,
+    sync_exclusions: Arc<AtomicUsize>,
+) -> jwalk::WalkDir {
     let root_buf = root.to_path_buf();
-    let callback_errors: Arc<Mutex<Vec<WalkError>>> = Arc::new(Mutex::new(Vec::new()));
-    let callback_errors_ref = Arc::clone(&callback_errors);
+    let ignore = options.ignore;
+    let is_excluded_from_sync = options.is_excluded_from_sync;
 
     let parallelism = if options.num_threads == 1 {
         jwalk::Parallelism::Serial
@@ -177,41 +244,61 @@ pub fn walk_directory(root: &Path, options: &WalkOptions) -> WalkResult {
         jwalk::Parallelism::RayonNewPool(options.num_threads)
     };
 
-    let walker = jwalk::WalkDir::new(root)
+    jwalk::WalkDir::new(root)
         .parallelism(parallelism)
         .skip_hidden(false)
         .follow_links(false)
         .process_read_dir(move |_depth, path, _state, children| {
-            // Capture errors from directory reading before any filtering.
             let root = &root_buf;
             let parent_rel = path.strip_prefix(root).unwrap_or(path);
-            let mut errs = callback_errors_ref.lock().unwrap();
             children.retain(|entry_result| {
-                let Ok(entry) = entry_result else {
-                    // Extract error info before dropping.
-                    let err = entry_result.as_ref().unwrap_err();
-                    if let Some(abs_path) = err.path() {
-                        let rel = abs_path
-                            .strip_prefix(root)
-                            .unwrap_or(abs_path)
-                            .to_path_buf();
-                        errs.push(WalkError {
-                            path: rel,
-                            reason: err.to_string(),
-                        });
+                let entry = match entry_result {
+                    Ok(entry) => entry,
+                    Err(err) => {
+                        if let Some(abs_path) = err.path() {
+                            let rel = abs_path
+                                .strip_prefix(root)
+                                .unwrap_or(abs_path)
+                                .to_path_buf();
+                            errors.lock().unwrap().push(WalkError {
+                                path: rel,
+                                reason: err.to_string(),
+                            });
+                        }
+                        return false;
                     }
-                    return false;
                 };
 
-                if !ignore {
-                    return true;
-                }
-
                 let name = entry.file_name().to_string_lossy();
-                let ft = entry.file_type();
-                !should_ignore(&name, ft.is_dir(), parent_rel)
+                let is_dir = entry.file_type().is_dir();
+                if ignore.default_list && should_ignore(&name, is_dir, parent_rel) {
+                    return false;
+                }
+                if ignore.unsynced {
+                    if UNSYNCED_NAMES.contains(&name.as_ref()) {
+                        return false;
+                    }
+                    if is_excluded_from_sync(&entry.path()) {
+                        sync_exclusions.fetch_add(1, Ordering::Relaxed);
+                        return false;
+                    }
+                }
+                true
             });
-        });
+        })
+}
+
+/// Walk a directory tree, returning sorted entries and any errors encountered.
+/// Leaves out entries according to `options.ignore`.
+pub fn walk_directory(root: &Path, options: &WalkOptions) -> WalkResult {
+    let callback_errors: Arc<Mutex<Vec<WalkError>>> = Arc::new(Mutex::new(Vec::new()));
+    let sync_exclusions = Arc::new(AtomicUsize::new(0));
+    let walker = build_walker(
+        root,
+        options,
+        Arc::clone(&callback_errors),
+        Arc::clone(&sync_exclusions),
+    );
 
     let mut entries: Vec<WalkEntry> = Vec::new();
     let mut loop_errors: Vec<WalkError> = Vec::new();
@@ -274,7 +361,11 @@ pub fn walk_directory(root: &Path, options: &WalkOptions) -> WalkResult {
     errors.append(&mut loop_errors);
     errors.sort_by(|a, b| a.path.cmp(&b.path));
 
-    WalkResult { entries, errors }
+    WalkResult {
+        entries,
+        errors,
+        sync_exclusions: sync_exclusions.load(Ordering::Relaxed),
+    }
 }
 
 /// Result of the pipelined walk+hash operation.
@@ -287,6 +378,8 @@ pub struct PipelineResult {
     pub total_bytes: u64,
     /// Total number of files hashed.
     pub file_count: usize,
+    /// Entries left out as sync exclusions. An excluded directory counts once.
+    pub sync_exclusions: usize,
 }
 
 /// Walk a directory tree and hash files in parallel, pipelining both operations.
@@ -312,61 +405,19 @@ where
         Arc::new(Mutex::new(Vec::new()));
     let walk_errors_for_thread = Arc::clone(&walk_errors);
 
-    // Extract options before spawning thread (can't send reference across thread boundary).
-    let ignore = options.use_default_ignores;
     let num_threads = options.num_threads;
+    let callback_errors: Arc<Mutex<Vec<WalkError>>> = Arc::new(Mutex::new(Vec::new()));
+    let sync_exclusions = Arc::new(AtomicUsize::new(0));
+    let walker = build_walker(
+        &root_canonical,
+        options,
+        Arc::clone(&callback_errors),
+        Arc::clone(&sync_exclusions),
+    );
 
     // Spawn walker thread -- sends file entries to the channel as they're discovered.
     let walker_root = root_canonical.clone();
     let walker_handle = std::thread::spawn(move || {
-        let root_buf = walker_root.clone();
-        let callback_errors: Arc<Mutex<Vec<WalkError>>> = Arc::new(Mutex::new(Vec::new()));
-        let callback_errors_ref = Arc::clone(&callback_errors);
-
-        let parallelism = if num_threads == 1 {
-            jwalk::Parallelism::Serial
-        } else if num_threads == 0 {
-            jwalk::Parallelism::RayonDefaultPool {
-                busy_timeout: std::time::Duration::from_secs(1),
-            }
-        } else {
-            jwalk::Parallelism::RayonNewPool(num_threads)
-        };
-
-        let walker = jwalk::WalkDir::new(&walker_root)
-            .parallelism(parallelism)
-            .skip_hidden(false)
-            .follow_links(false)
-            .process_read_dir(move |_depth, path, _state, children| {
-                let root = &root_buf;
-                let parent_rel = path.strip_prefix(root).unwrap_or(path);
-                let mut errs = callback_errors_ref.lock().unwrap();
-                children.retain(|entry_result| {
-                    let Ok(entry) = entry_result else {
-                        let err = entry_result.as_ref().unwrap_err();
-                        if let Some(abs_path) = err.path() {
-                            let rel = abs_path
-                                .strip_prefix(root)
-                                .unwrap_or(abs_path)
-                                .to_path_buf();
-                            errs.push(WalkError {
-                                path: rel,
-                                reason: err.to_string(),
-                            });
-                        }
-                        return false;
-                    };
-
-                    if !ignore {
-                        return true;
-                    }
-
-                    let name = entry.file_name().to_string_lossy();
-                    let ft = entry.file_type();
-                    !should_ignore(&name, ft.is_dir(), parent_rel)
-                });
-            });
-
         let errors_ref = &walk_errors_for_thread;
 
         for entry in walker {
@@ -482,6 +533,7 @@ where
         errors,
         total_bytes,
         file_count,
+        sync_exclusions: sync_exclusions.load(Ordering::Relaxed),
     }
 }
 
@@ -492,16 +544,54 @@ mod tests {
     use std::os::unix::fs as unix_fs;
     use tempfile::TempDir;
 
-    fn default_options() -> WalkOptions {
+    /// Stands in for the sync provider: entries named "excluded*" are excluded from sync.
+    fn named_excluded(path: &Path) -> bool {
+        path.file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with("excluded"))
+    }
+
+    fn unsynced_options(default_list: bool) -> WalkOptions {
         WalkOptions {
-            use_default_ignores: true,
+            ignore: IgnoreSettings {
+                default_list,
+                unsynced: true,
+            },
+            is_excluded_from_sync: named_excluded,
             num_threads: 1,
         }
     }
 
-    fn no_ignore_options() -> WalkOptions {
+    fn walked_paths(result: &WalkResult) -> Vec<&str> {
+        result
+            .entries
+            .iter()
+            .map(|e| e.path.to_str().unwrap())
+            .collect()
+    }
+
+    /// Create a tree with sync exclusions, default-ignored entries, and sumpig output.
+    fn create_synced_tree(dir: &TempDir) {
+        for sub in ["excluded_dir", "node_modules", ".sumpig-fingerprints"] {
+            fs::create_dir(dir.path().join(sub)).unwrap();
+            fs::write(dir.path().join(sub).join("f.txt"), "f").unwrap();
+        }
+        for file in ["a.txt", "excluded.txt", ".DS_Store"] {
+            fs::write(dir.path().join(file), file).unwrap();
+        }
+    }
+
+    fn default_options() -> WalkOptions {
         WalkOptions {
-            use_default_ignores: false,
+            ignore: IgnoreSettings::DEFAULT,
+            is_excluded_from_sync: named_excluded,
+            num_threads: 1,
+        }
+    }
+
+    fn ignore_none_options() -> WalkOptions {
+        WalkOptions {
+            ignore: IgnoreSettings::NONE,
+            is_excluded_from_sync: named_excluded,
             num_threads: 1,
         }
     }
@@ -650,7 +740,7 @@ mod tests {
     }
 
     #[test]
-    fn walk_no_ignore_includes_everything() {
+    fn walk_ignore_none_includes_everything() {
         let dir = TempDir::new().unwrap();
         fs::create_dir(dir.path().join("node_modules")).unwrap();
         fs::write(dir.path().join("node_modules/pkg.json"), "{}").unwrap();
@@ -666,7 +756,7 @@ mod tests {
         fs::write(dir.path().join(".git/index.lock"), "").unwrap();
         fs::write(dir.path().join("keep.txt"), "keep").unwrap();
 
-        let result = walk_directory(dir.path(), &no_ignore_options());
+        let result = walk_directory(dir.path(), &ignore_none_options());
         let paths: Vec<&str> = result
             .entries
             .iter()
@@ -974,7 +1064,8 @@ mod tests {
 
         // Pipelined: walk+hash overlapped.
         let pipeline_opts = WalkOptions {
-            use_default_ignores: true,
+            ignore: IgnoreSettings::DEFAULT,
+            is_excluded_from_sync: named_excluded,
             num_threads: 1,
         };
         let pipeline_result = walk_and_hash(dir.path(), &pipeline_opts, true, false, |_| {});
@@ -993,5 +1084,74 @@ mod tests {
 
         assert_eq!(sequential, pipelined);
         assert_eq!(pipeline_result.file_count, 3);
+    }
+
+    #[test]
+    fn unsynced_leaves_out_only_sync_exclusions_and_machine_files() {
+        let dir = TempDir::new().unwrap();
+        create_synced_tree(&dir);
+
+        let result = walk_directory(dir.path(), &unsynced_options(false));
+
+        assert_eq!(
+            walked_paths(&result),
+            ["a.txt", "node_modules", "node_modules/f.txt"]
+        );
+        assert_eq!(result.sync_exclusions, 2);
+    }
+
+    #[test]
+    fn unsynced_combines_with_default_list() {
+        let dir = TempDir::new().unwrap();
+        create_synced_tree(&dir);
+
+        let result = walk_directory(dir.path(), &unsynced_options(true));
+
+        assert_eq!(walked_paths(&result), ["a.txt"]);
+        assert_eq!(result.sync_exclusions, 2);
+    }
+
+    #[test]
+    fn sync_exclusions_kept_unless_requested() {
+        let dir = TempDir::new().unwrap();
+        create_synced_tree(&dir);
+
+        let result = walk_directory(dir.path(), &default_options());
+
+        assert!(walked_paths(&result).contains(&"excluded.txt"));
+        assert_eq!(result.sync_exclusions, 0);
+    }
+
+    #[test]
+    fn pipeline_leaves_out_sync_exclusions() {
+        let dir = TempDir::new().unwrap();
+        create_synced_tree(&dir);
+
+        let result = walk_and_hash(dir.path(), &unsynced_options(true), true, false, |_| {});
+
+        let paths: Vec<&Path> = result.hashed.iter().map(|(p, _)| p.as_path()).collect();
+        assert_eq!(paths, [Path::new("a.txt")]);
+        assert_eq!(result.sync_exclusions, 2);
+    }
+
+    #[test]
+    fn ignore_settings_round_trip_through_text() {
+        for text in ["default", "unsynced", "default,unsynced", "none"] {
+            let settings: IgnoreSettings = text.parse().unwrap();
+            assert_eq!(settings.to_string(), text);
+        }
+    }
+
+    #[test]
+    fn ignore_settings_order_does_not_matter() {
+        let settings: IgnoreSettings = "unsynced,default".parse().unwrap();
+        assert_eq!(settings.to_string(), "default,unsynced");
+    }
+
+    #[test]
+    fn ignore_settings_reject_invalid_text() {
+        for text in ["", "bogus", "none,default", "default,"] {
+            assert!(text.parse::<IgnoreSettings>().is_err(), "{text:?}");
+        }
     }
 }
