@@ -90,6 +90,7 @@ bump version="":
     echo "v$new released!"
 
 # Delete a GitHub release and re-tag the current commit to re-trigger release workflows.
+# Only works if the release was never published: published releases are locked, so bump to the next version instead.
 # Preserves the annotated tag message (release notes) across delete/recreate.
 # Usage: just retag 0.2.0
 # Install git pre-commit hook that runs all checks before each commit
