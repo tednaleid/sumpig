@@ -36,6 +36,8 @@ jobs:
   publish:
     needs: build
     runs-on: ubuntu-latest
+    # holds HOMEBREW_TAP_TOKEN, and only version tags can use it
+    environment: release
     env:
       HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
     steps:
