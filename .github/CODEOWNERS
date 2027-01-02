@@ -1,0 +1,4 @@
+# Changes to these need Ted's approval: they control releases or can run on his machine.
+/.github/ @tednaleid
+/.claude/ @tednaleid
+/justfile @tednaleid
