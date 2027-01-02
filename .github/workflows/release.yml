@@ -36,6 +36,11 @@ jobs:
   publish:
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
     steps:
       - uses: actions/checkout@v6
         with:
@@ -46,6 +51,10 @@ jobs:
           merge-multiple: true
       - name: Ensure annotated tag is available
         run: git fetch origin "refs/tags/${{ github.ref_name }}:refs/tags/${{ github.ref_name }}" --force
+      # tednaleid/homebrew-tap refuses files without this signature
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: sumpig-*.tar.gz
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
