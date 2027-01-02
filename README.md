@@ -17,7 +17,7 @@ deploy artifacts, etc.
 ### Homebrew
 
 ```
-brew install tednaleid/sumpig/sumpig
+brew install tednaleid/tap/sumpig
 ```
 
 To upgrade to the latest version:
