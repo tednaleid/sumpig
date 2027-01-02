@@ -9,8 +9,8 @@ sumpig and montty.
 The release pipeline has three parts:
 
 1. **`just bump`** -- version bump, Claude release notes, annotated tag, push
-2. **GitHub Actions release workflow** -- multi-platform build, GitHub Release, Homebrew update
-3. **Homebrew tap repo** -- separate repo that holds the Formula, auto-updated by CI
+2. **GitHub Actions release workflow** -- multi-platform build, GitHub Release
+3. **Homebrew tap repo** -- `tednaleid/homebrew-tap`, shared by all apps, which updates itself from their releases
 
 ```
 Developer runs: just bump 0.3.0
@@ -23,12 +23,12 @@ Developer runs: just bump 0.3.0
 GitHub Actions triggers on tag push
   -> Builds release binaries for each platform
   -> Uploads to GitHub Release with release notes from tag
-  -> Computes SHA-256 for each artifact
-  -> Clones homebrew-<project> tap repo
-  -> Generates Formula with version + SHA-256 values
-  -> Commits and pushes to tap repo
 
-Users install with: brew install <owner>/<project>/<project>
+tednaleid/homebrew-tap checks hourly, or right away with `just poke` there
+  -> Finds the new release and reads its SHA-256 values
+  -> Commits the new version to the Formula
+
+Users install with: brew install tednaleid/tap/<project>
 ```
 
 ---
@@ -255,43 +255,10 @@ and `sha256` fields, but keep `#{version}` in the urls so Homebrew resolves them
 
 ### One-time setup
 
-1. Create a `scripts/setup-homebrew-tap.sh` that:
-   - Creates `owner/homebrew-project` repo via `gh repo create`
-   - Fetches latest release, downloads each platform artifact
-   - Computes SHA-256 for each
-   - Generates the initial `Formula/project.rb`
-   - Creates a README with install instructions
-   - Commits and pushes
+1. Turn on immutable releases in the project repo. The tap refuses a release whose files could still be replaced.
+2. Add `Formula/<project>.rb` to `tednaleid/homebrew-tap`, with the project repo as `homepage`.
 
-2. Create a fine-grained Personal Access Token:
-   - Go to: https://github.com/settings/personal-access-tokens/new
-   - Scope: Only the `owner/homebrew-project` repo
-   - Permissions: Contents -> Read and write
-   - Store as `HOMEBREW_TAP_TOKEN` secret on the main project repo:
-     `gh secret set HOMEBREW_TAP_TOKEN --repo owner/project`
-
-### Auto-update from CI
-
-In the release workflow's publish job, after uploading artifacts:
-
-```yaml
-- name: Compute artifact SHA-256 values
-  if: env.HOMEBREW_TAP_TOKEN != ''
-  id: sha256
-  run: |
-    echo "macos_arm=$(shasum -a 256 project-aarch64-apple-darwin.tar.gz | awk '{print $1}')" >> "$GITHUB_OUTPUT"
-    echo "macos_intel=$(shasum -a 256 project-x86_64-apple-darwin.tar.gz | awk '{print $1}')" >> "$GITHUB_OUTPUT"
-    echo "linux=$(shasum -a 256 project-x86_64-unknown-linux-gnu.tar.gz | awk '{print $1}')" >> "$GITHUB_OUTPUT"
-
-- name: Update Homebrew formula
-  if: env.HOMEBREW_TAP_TOKEN != ''
-  run: |
-    VERSION="${GITHUB_REF_NAME#v}"
-    # ... clone tap repo, generate formula with SHA-256 values, commit, push
-```
-
-The `if: env.HOMEBREW_TAP_TOKEN != ''` guard means the workflow works without Homebrew
-configured -- it just skips the formula update step.
+The project repo needs no token and no Homebrew steps in its release workflow.
 
 ---
 
