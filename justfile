@@ -89,9 +89,6 @@ bump version="":
     git push && git push --tags
     echo "v$new released!"
 
-# Delete a GitHub release and re-tag the current commit to re-trigger release workflows.
-# Preserves the annotated tag message (release notes) across delete/recreate.
-# Usage: just retag 0.2.0
 # Install git pre-commit hook that runs all checks before each commit
 install-hooks:
     #!/usr/bin/env bash
@@ -101,9 +98,21 @@ install-hooks:
     chmod +x "$hook"
     echo "Installed pre-commit hook: $hook"
 
+# Delete a GitHub release and re-tag the current commit to re-trigger release workflows.
+# Preserves the annotated tag message (release notes) across delete/recreate.
+# Refuses a published version: its release is locked and its number can never be reused.
+# Usage: just retag 0.2.0
 retag version:
     #!/usr/bin/env bash
     set -euo pipefail
+    published=$(gh release list --exclude-drafts --limit 1000 --json tagName --jq '.[].tagName') || {
+        echo "Cannot tell whether v{{version}} is already published; nothing was changed." >&2
+        exit 1
+    }
+    if grep -qxF "v{{version}}" <<< "$published"; then
+        echo "v{{version}} is already published and cannot be released again. Bump to a new version instead." >&2
+        exit 1
+    fi
     # Save existing tag annotation before deleting
     notes=$(git tag -l --format='%(contents)' "v{{version}}" 2>/dev/null || echo "v{{version}}")
     notes_file=$(mktemp)
